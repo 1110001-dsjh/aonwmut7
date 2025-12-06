@@ -1,0 +1,614 @@
+import React, { useState, useRef, useEffect, useCallback } from 'react';
+import { Book, Image as ImageIcon, Settings, Upload, X, ArrowUp, ArrowDown, FileText, Check, AlertCircle, Loader, Download, LayoutTemplate, Smartphone } from 'lucide-react';
+
+// 動態加載外部函式庫的 Hook
+const useScript = (url) => {
+  useEffect(() => {
+    const script = document.createElement('script');
+    script.src = url;
+    script.async = true;
+    document.body.appendChild(script);
+    return () => {
+      document.body.removeChild(script);
+    };
+  }, [url]);
+};
+
+const App = () => {
+  // 加載必要的函式庫
+  useScript('https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js');
+  useScript('https://cdnjs.cloudflare.com/ajax/libs/FileSaver.js/2.0.5/FileSaver.min.js');
+
+  const [files, setFiles] = useState([]);
+  const [metadata, setMetadata] = useState({
+    title: '我的漫畫',
+    author: '未知作者',
+    publisher: 'MangaBinder',
+  });
+  const [settings, setSettings] = useState({
+    direction: 'rtl', // rtl: 右翻 (漫畫), ltr: 左翻 (相簿)
+    format: 'webp', // original, webp
+    quality: 85,
+    blankPageAfterCover: true,
+    resize: false,
+    maxHeight: 1920
+  });
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [progress, setProgress] = useState({ current: 0, total: 0, status: '' });
+  const [dragOver, setDragOver] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+
+  // 處理檔案上傳
+  const handleFileUpload = (e) => {
+    const uploadedFiles = Array.from(e.target.files || e.dataTransfer.files);
+    
+    // 過濾非圖片
+    const validFiles = uploadedFiles.filter(file => file.type.startsWith('image/'));
+    
+    if (validFiles.length !== uploadedFiles.length) {
+      setErrorMsg('已略過非圖片檔案');
+      setTimeout(() => setErrorMsg(''), 3000);
+    }
+
+    // 產生預覽並加入列表
+    const newFiles = validFiles.map(file => ({
+      id: Math.random().toString(36).substr(2, 9),
+      file,
+      preview: URL.createObjectURL(file),
+      name: file.name
+    }));
+
+    // 依檔名預設排序，但允許後續手動調整
+    const sortedNewFiles = newFiles.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+
+    setFiles(prev => [...prev, ...sortedNewFiles]);
+  };
+
+  const handleDrop = (e) => {
+    e.preventDefault();
+    setDragOver(false);
+    handleFileUpload(e);
+  };
+
+  const removeFile = (id) => {
+    setFiles(prev => prev.filter(f => f.id !== id));
+  };
+
+  const moveFile = (index, direction) => {
+    const newFiles = [...files];
+    if (direction === 'up' && index > 0) {
+      [newFiles[index], newFiles[index - 1]] = [newFiles[index - 1], newFiles[index]];
+    } else if (direction === 'down' && index < newFiles.length - 1) {
+      [newFiles[index], newFiles[index + 1]] = [newFiles[index + 1], newFiles[index]];
+    }
+    setFiles(newFiles);
+  };
+
+  // 圖片處理核心邏輯
+  const processImageToBlob = (file, targetFormat, quality, resize, maxHeight) => {
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        let width = img.width;
+        let height = img.height;
+
+        // 簡單的尺寸統一邏輯 (基於高度縮放，保持比例)
+        if (resize && height > maxHeight) {
+          const ratio = maxHeight / height;
+          height = maxHeight;
+          width = width * ratio;
+        }
+
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, width, height);
+
+        const mimeType = targetFormat === 'webp' ? 'image/webp' : 'image/jpeg';
+        
+        canvas.toBlob((blob) => {
+          resolve({ 
+            blob, 
+            width, 
+            height, 
+            ext: targetFormat === 'webp' ? 'webp' : 'jpg' 
+          });
+        }, mimeType, quality / 100);
+      };
+      img.src = URL.createObjectURL(file);
+    });
+  };
+
+  // 生成 EPUB
+  const generateEPUB = async () => {
+    if (files.length === 0) return;
+    if (!window.JSZip || !window.saveAs) {
+      setErrorMsg('系統模組尚未加載完成，請稍候再試。');
+      return;
+    }
+
+    setIsProcessing(true);
+    setProgress({ current: 0, total: files.length, status: '初始化...' });
+
+    try {
+      const zip = new window.JSZip();
+      
+      // 1. Mimetype (必須是第一個檔案，且無壓縮)
+      zip.file('mimetype', 'application/epub+zip', { compression: "STORE" });
+
+      // 2. Container
+      zip.folder('META-INF').file('container.xml', `<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+   <rootfiles>
+      <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+   </rootfiles>
+</container>`);
+
+      const oebps = zip.folder('OEBPS');
+      const imgFolder = oebps.folder('Images');
+      const textFolder = oebps.folder('Text');
+      const stylesFolder = oebps.folder('Styles');
+
+      // 3. CSS (簡化 CSS，因為主要依賴 Viewport 和 Fixed Layout)
+      stylesFolder.file('style.css', `@page { margin: 0; } body { margin: 0; padding: 0; width: 100%; height: 100%; } img { width: 100%; height: 100%; object-fit: contain; }`);
+
+      let manifestItems = [];
+      let spineItems = [];
+      let firstImageDims = { width: 800, height: 1200 }; // 用於空白頁的預設尺寸
+      
+      // 4. 處理每一張圖片
+      for (let i = 0; i < files.length; i++) {
+        const fileObj = files[i];
+        setProgress({ 
+          current: i + 1, 
+          total: files.length, 
+          status: `正在處理: ${fileObj.name}` 
+        });
+
+        // 圖片轉換
+        const { blob, width, height, ext } = await processImageToBlob(
+          fileObj.file, 
+          settings.format, 
+          settings.quality, 
+          settings.resize, 
+          settings.maxHeight
+        );
+
+        if (i === 0) firstImageDims = { width, height };
+
+        const imgFileName = `image-${i + 1}.${ext}`;
+        const xhtmlFileName = `page-${i + 1}.xhtml`;
+
+        // 加入圖片到 ZIP
+        imgFolder.file(imgFileName, blob);
+
+        // 建立 XHTML 包裹頁 (修正為 Fixed Layout 結構，移除 100vh flex)
+        const xhtmlContent = `<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+  <title>${metadata.title} - Page ${i + 1}</title>
+  <link href="../Styles/style.css" rel="stylesheet" type="text/css"/>
+  <meta name="viewport" content="width=${width}, height=${height}"/>
+</head>
+<body style="margin:0;padding:0;">
+    <img src="../Images/${imgFileName}" alt="Page ${i + 1}" style="width:100%;height:100%;"/>
+</body>
+</html>`;
+        textFolder.file(xhtmlFileName, xhtmlContent);
+
+        // 紀錄 Manifest 和 Spine
+        manifestItems.push(`<item id="img-${i + 1}" href="Images/${imgFileName}" media-type="image/${ext === 'jpg' ? 'jpeg' : ext}"/>`);
+        manifestItems.push(`<item id="page-${i + 1}" href="Text/${xhtmlFileName}" media-type="application/xhtml+xml"/>`);
+        spineItems.push(`<itemref idref="page-${i + 1}"/>`);
+
+        // 插入空白頁邏輯 (如果是封面之後)
+        if (i === 0 && settings.blankPageAfterCover && files.length > 1) {
+          const blankFileName = `blank.xhtml`;
+          // 空白頁也需要 Viewport，使用第一頁的尺寸
+          const blankContent = `<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE html><html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+<title>Blank Page</title>
+<meta name="viewport" content="width=${firstImageDims.width}, height=${firstImageDims.height}"/>
+</head>
+<body style="margin:0;padding:0;"></body></html>`;
+          textFolder.file(blankFileName, blankContent);
+          
+          if (!manifestItems.some(item => item.includes('id="blank"'))) {
+             manifestItems.push(`<item id="blank" href="Text/${blankFileName}" media-type="application/xhtml+xml"/>`);
+          }
+          spineItems.push(`<itemref idref="blank"/>`);
+        }
+      }
+
+      // 5. 生成 content.opf (修正：加入 rendition metadata 宣告 Fixed Layout)
+      const opfContent = `<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="BookId" version="3.0" prefix="rendition: http://www.idpf.org/vocab/rendition/#">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>${metadata.title}</dc:title>
+    <dc:creator>${metadata.author}</dc:creator>
+    <dc:publisher>${metadata.publisher}</dc:publisher>
+    <dc:language>zh-TW</dc:language>
+    <meta property="dcterms:modified">${new Date().toISOString().split('.')[0]}Z</meta>
+    <meta property="rendition:layout">pre-paginated</meta>
+    <meta property="rendition:spread">auto</meta>
+    ${files.length > 0 ? '<meta name="cover" content="img-1" />' : ''}
+  </metadata>
+  <manifest>
+    <item id="style" href="Styles/style.css" media-type="text/css"/>
+    <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+    ${manifestItems.join('\n    ')}
+  </manifest>
+  <spine page-progression-direction="${settings.direction}" toc="ncx">
+    ${spineItems.join('\n    ')}
+  </spine>
+</package>`;
+
+      oebps.file('content.opf', opfContent);
+
+      // 6. 生成 toc.ncx (相容舊版閱讀器)
+      const ncxContent = `<?xml version="1.0" encoding="UTF-8"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+  <head>
+    <meta name="dtb:uid" content="urn:uuid:12345"/>
+    <meta name="dtb:depth" content="1"/>
+    <meta name="dtb:totalPageCount" content="${files.length}"/>
+    <meta name="dtb:maxPageNumber" content="0"/>
+  </head>
+  <docTitle><text>${metadata.title}</text></docTitle>
+  <navMap>
+    <navPoint id="navPoint-1" playOrder="1">
+      <navLabel><text>Start</text></navLabel>
+      <content src="Text/page-1.xhtml"/>
+    </navPoint>
+  </navMap>
+</ncx>`;
+      oebps.file('toc.ncx', ncxContent);
+
+      // 7. 打包並下載
+      setProgress({ ...progress, status: '正在打包 EPUB...' });
+      const content = await zip.generateAsync({ type: "blob" });
+      const safeTitle = metadata.title.replace(/[^a-z0-9\u4e00-\u9fa5]/gi, '_');
+      window.saveAs(content, `${safeTitle}.epub`);
+
+      setIsProcessing(false);
+      setProgress({ current: 0, total: 0, status: '完成！' });
+
+    } catch (err) {
+      console.error(err);
+      setErrorMsg('轉換過程中發生錯誤');
+      setIsProcessing(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-800 font-sans flex flex-col md:flex-row">
+      
+      {/* 側邊欄：設定與元數據 */}
+      <aside className="w-full md:w-80 bg-white shadow-lg z-10 flex flex-col h-auto md:h-screen overflow-y-auto border-r border-slate-200">
+        <div className="p-6 bg-slate-800 text-white">
+          <div className="flex items-center gap-2 mb-1">
+            <Book className="w-6 h-6 text-blue-400" />
+            <h1 className="text-xl font-bold tracking-wide">MangaBinder</h1>
+          </div>
+          <p className="text-xs text-slate-400">專為漫畫與相簿設計的 EPUB 工具</p>
+        </div>
+
+        <div className="p-6 space-y-8 flex-1">
+          {/* 元數據區塊 */}
+          <section className="space-y-4">
+            <div className="flex items-center gap-2 text-slate-800 font-semibold border-b pb-2">
+              <FileText className="w-4 h-4" />
+              <h2>書籍資訊</h2>
+            </div>
+            <div className="space-y-3">
+              <div>
+                <label className="text-xs font-medium text-slate-500 uppercase">書名</label>
+                <input 
+                  type="text" 
+                  value={metadata.title}
+                  onChange={(e) => setMetadata({...metadata, title: e.target.value})}
+                  className="w-full mt-1 p-2 bg-slate-50 border border-slate-300 rounded focus:ring-2 focus:ring-blue-500 outline-none transition"
+                />
+              </div>
+              <div>
+                <label className="text-xs font-medium text-slate-500 uppercase">作者</label>
+                <input 
+                  type="text" 
+                  value={metadata.author}
+                  onChange={(e) => setMetadata({...metadata, author: e.target.value})}
+                  className="w-full mt-1 p-2 bg-slate-50 border border-slate-300 rounded focus:ring-2 focus:ring-blue-500 outline-none transition"
+                />
+              </div>
+              <div>
+                <label className="text-xs font-medium text-slate-500 uppercase">出版社 / 製作</label>
+                <input 
+                  type="text" 
+                  value={metadata.publisher}
+                  onChange={(e) => setMetadata({...metadata, publisher: e.target.value})}
+                  className="w-full mt-1 p-2 bg-slate-50 border border-slate-300 rounded focus:ring-2 focus:ring-blue-500 outline-none transition"
+                />
+              </div>
+            </div>
+          </section>
+
+          {/* 設定區塊 */}
+          <section className="space-y-4">
+            <div className="flex items-center gap-2 text-slate-800 font-semibold border-b pb-2">
+              <Settings className="w-4 h-4" />
+              <h2>輸出與排版</h2>
+            </div>
+            
+            <div className="space-y-4">
+              {/* 閱讀方向 */}
+              <div>
+                <label className="text-sm font-medium text-slate-700 block mb-2">閱讀方向</label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button 
+                    onClick={() => setSettings({...settings, direction: 'rtl'})}
+                    className={`p-2 text-sm border rounded flex flex-col items-center gap-1 transition ${settings.direction === 'rtl' ? 'bg-blue-50 border-blue-500 text-blue-700' : 'bg-white text-slate-500 hover:bg-slate-50'}`}
+                  >
+                    <Book className="w-4 h-4 rotate-180" />
+                    <span>右翻 (漫畫)</span>
+                  </button>
+                  <button 
+                    onClick={() => setSettings({...settings, direction: 'ltr'})}
+                    className={`p-2 text-sm border rounded flex flex-col items-center gap-1 transition ${settings.direction === 'ltr' ? 'bg-blue-50 border-blue-500 text-blue-700' : 'bg-white text-slate-500 hover:bg-slate-50'}`}
+                  >
+                    <Book className="w-4 h-4" />
+                    <span>左翻 (一般)</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* 格式設定 */}
+              <div>
+                <label className="text-sm font-medium text-slate-700 block mb-2">圖片處理</label>
+                <div className="space-y-3">
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input 
+                      type="radio" 
+                      checked={settings.format === 'webp'}
+                      onChange={() => setSettings({...settings, format: 'webp'})}
+                      className="text-blue-600 focus:ring-blue-500"
+                    />
+                    <span className="text-sm">轉換為 WebP (推薦，體積小)</span>
+                  </label>
+                  
+                  {settings.format === 'webp' && (
+                     <div className="ml-6">
+                       <div className="flex justify-between text-xs text-slate-500 mb-1">
+                         <span>畫質</span>
+                         <span>{settings.quality}%</span>
+                       </div>
+                       <input 
+                         type="range" 
+                         min="50" max="100" 
+                         value={settings.quality}
+                         onChange={(e) => setSettings({...settings, quality: parseInt(e.target.value)})}
+                         className="w-full h-1 bg-slate-200 rounded-lg appearance-none cursor-pointer"
+                       />
+                     </div>
+                  )}
+
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input 
+                      type="radio" 
+                      checked={settings.format === 'original'}
+                      onChange={() => setSettings({...settings, format: 'original'})}
+                      className="text-blue-600 focus:ring-blue-500"
+                    />
+                    <span className="text-sm">保持原圖格式 (JPG/PNG)</span>
+                  </label>
+                </div>
+              </div>
+
+              {/* 進階選項 */}
+              <div className="pt-2 border-t border-slate-100 space-y-2">
+                 <label className="flex items-start gap-2 cursor-pointer group">
+                    <div className="relative flex items-center">
+                      <input 
+                        type="checkbox" 
+                        checked={settings.blankPageAfterCover}
+                        onChange={(e) => setSettings({...settings, blankPageAfterCover: e.target.checked})}
+                        className="peer h-4 w-4 text-blue-600 focus:ring-blue-500 border-gray-300 rounded"
+                      />
+                    </div>
+                    <div className="text-sm text-slate-600 group-hover:text-slate-900">
+                      <div>封面後插入空白頁</div>
+                      <div className="text-xs text-slate-400">防止跨頁錯位 (適合漫畫)</div>
+                    </div>
+                 </label>
+
+                 <label className="flex items-start gap-2 cursor-pointer group">
+                    <div className="relative flex items-center">
+                      <input 
+                        type="checkbox" 
+                        checked={settings.resize}
+                        onChange={(e) => setSettings({...settings, resize: e.target.checked})}
+                        className="peer h-4 w-4 text-blue-600 focus:ring-blue-500 border-gray-300 rounded"
+                      />
+                    </div>
+                    <div className="text-sm text-slate-600 group-hover:text-slate-900">
+                      <div>限制圖片高度</div>
+                      {settings.resize && (
+                        <div className="text-xs text-slate-400 mt-1">
+                          最大高: 
+                          <input 
+                            type="number" 
+                            className="w-16 ml-1 border rounded px-1 text-slate-700"
+                            value={settings.maxHeight}
+                            onChange={(e) => setSettings({...settings, maxHeight: parseInt(e.target.value)})}
+                          /> px
+                        </div>
+                      )}
+                    </div>
+                 </label>
+              </div>
+
+            </div>
+          </section>
+        </div>
+
+        <div className="p-6 border-t border-slate-200 bg-slate-50">
+          <button 
+            onClick={generateEPUB}
+            disabled={isProcessing || files.length === 0}
+            className={`w-full py-3 px-4 rounded-lg shadow-sm font-bold flex items-center justify-center gap-2 transition-all
+              ${isProcessing || files.length === 0 
+                ? 'bg-slate-300 text-slate-500 cursor-not-allowed' 
+                : 'bg-blue-600 hover:bg-blue-700 text-white shadow-blue-200 hover:shadow-lg transform hover:-translate-y-0.5'}`}
+          >
+            {isProcessing ? (
+              <>
+                <Loader className="w-5 h-5 animate-spin" />
+                <span>處理中...</span>
+              </>
+            ) : (
+              <>
+                <Download className="w-5 h-5" />
+                <span>開始轉換 ({files.length} 頁)</span>
+              </>
+            )}
+          </button>
+        </div>
+      </aside>
+
+      {/* 主內容區：檔案管理 */}
+      <main className="flex-1 flex flex-col h-screen overflow-hidden bg-slate-100 relative">
+        
+        {/* 工具列 */}
+        <div className="bg-white border-b border-slate-200 px-6 py-3 flex items-center justify-between shadow-sm z-10">
+          <div className="flex items-center gap-4">
+             <h2 className="font-bold text-slate-700">圖片列表</h2>
+             <span className="text-xs px-2 py-1 bg-slate-100 rounded text-slate-500">
+               {files.length} 張圖片
+             </span>
+          </div>
+          <button 
+            onClick={() => setFiles([])}
+            className="text-xs text-red-500 hover:text-red-600 font-medium px-3 py-1 hover:bg-red-50 rounded transition"
+            disabled={files.length === 0}
+          >
+            清空列表
+          </button>
+        </div>
+
+        {/* 檔案列表區 */}
+        <div 
+          className={`flex-1 overflow-y-auto p-6 transition-colors duration-200 
+            ${dragOver ? 'bg-blue-50 border-4 border-blue-400 border-dashed m-4 rounded-xl' : ''}`}
+          onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={handleDrop}
+        >
+          {files.length === 0 ? (
+            <div className="h-full flex flex-col items-center justify-center text-slate-400 border-2 border-dashed border-slate-300 rounded-xl m-2">
+              <Upload className="w-16 h-16 mb-4 text-slate-300" />
+              <p className="text-lg font-medium text-slate-600">拖放圖片到這裡</p>
+              <p className="text-sm mt-2">支援 JPG, PNG, GIF, WebP</p>
+              <label className="mt-6 px-6 py-2 bg-white border border-slate-300 text-slate-700 rounded-lg shadow-sm hover:bg-slate-50 cursor-pointer font-medium transition">
+                選擇檔案
+                <input type="file" multiple accept="image/*" onChange={handleFileUpload} className="hidden" />
+              </label>
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4">
+              {files.map((item, index) => (
+                <div 
+                  key={item.id} 
+                  className={`group relative bg-white rounded-lg shadow-sm border border-slate-200 overflow-hidden hover:shadow-md transition ${index === 0 ? 'ring-2 ring-blue-500' : ''}`}
+                >
+                  {/* 封面標記 */}
+                  {index === 0 && (
+                    <div className="absolute top-0 left-0 bg-blue-500 text-white text-[10px] px-2 py-1 z-10 font-bold shadow-sm">
+                      封面 (Cover)
+                    </div>
+                  )}
+
+                  {/* 序號 */}
+                  <div className="absolute top-2 right-2 bg-black/60 text-white text-xs px-1.5 py-0.5 rounded backdrop-blur-sm">
+                    {index + 1}
+                  </div>
+
+                  {/* 圖片預覽 */}
+                  <div className="aspect-[2/3] bg-slate-100 relative overflow-hidden">
+                    <img src={item.preview} alt={item.name} className="w-full h-full object-cover" />
+                    
+                    {/* 懸浮操作層 */}
+                    <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition flex flex-col items-center justify-center gap-2">
+                       <div className="flex gap-2">
+                         <button 
+                           onClick={() => moveFile(index, 'up')} 
+                           disabled={index === 0}
+                           className="p-1.5 bg-white text-slate-800 rounded-full hover:bg-blue-100 disabled:opacity-50 disabled:hover:bg-white"
+                           title="向前移"
+                         >
+                           <ArrowUp className="w-4 h-4" />
+                         </button>
+                         <button 
+                           onClick={() => moveFile(index, 'down')}
+                           disabled={index === files.length - 1} 
+                           className="p-1.5 bg-white text-slate-800 rounded-full hover:bg-blue-100 disabled:opacity-50 disabled:hover:bg-white"
+                           title="向後移"
+                         >
+                           <ArrowDown className="w-4 h-4" />
+                         </button>
+                       </div>
+                       <button 
+                         onClick={() => removeFile(item.id)}
+                         className="p-1.5 bg-red-500 text-white rounded-full hover:bg-red-600 mt-2 shadow-sm"
+                         title="刪除"
+                       >
+                         <X className="w-4 h-4" />
+                       </button>
+                    </div>
+                  </div>
+
+                  {/* 檔名 */}
+                  <div className="p-2 bg-white">
+                    <p className="text-xs text-slate-600 truncate" title={item.name}>{item.name}</p>
+                  </div>
+                </div>
+              ))}
+              
+              {/* 最後加入的添加按鈕 */}
+              <label className="flex flex-col items-center justify-center aspect-[2/3] border-2 border-dashed border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer transition text-slate-400 hover:text-slate-600">
+                <Upload className="w-8 h-8 mb-2" />
+                <span className="text-xs font-medium">加入更多</span>
+                <input type="file" multiple accept="image/*" onChange={handleFileUpload} className="hidden" />
+              </label>
+            </div>
+          )}
+        </div>
+
+        {/* 錯誤/狀態提示浮層 */}
+        {errorMsg && (
+          <div className="absolute top-20 left-1/2 transform -translate-x-1/2 bg-red-600 text-white px-4 py-2 rounded-lg shadow-lg flex items-center gap-2 animate-bounce">
+            <AlertCircle className="w-5 h-5" />
+            <span>{errorMsg}</span>
+          </div>
+        )}
+
+        {/* 處理進度遮罩 */}
+        {isProcessing && (
+          <div className="absolute inset-0 bg-white/80 backdrop-blur-sm z-50 flex flex-col items-center justify-center">
+            <div className="w-64 bg-slate-200 rounded-full h-4 mb-4 overflow-hidden">
+              <div 
+                className="bg-blue-600 h-full transition-all duration-300 ease-out"
+                style={{ width: `${(progress.current / progress.total) * 100}%` }}
+              ></div>
+            </div>
+            <p className="text-slate-800 font-bold text-lg mb-1">{Math.round((progress.current / progress.total) * 100)}%</p>
+            <p className="text-slate-500 text-sm animate-pulse">{progress.status}</p>
+          </div>
+        )}
+
+      </main>
+    </div>
+  );
+};
+
+export default App;
